@@ -30,6 +30,7 @@ Each project is lightweight, mobile-friendly, and hosted via GitHub Pages, made 
 | 🌐 <a href="https://navchandar.github.io/lab/ip/" target="_blank">**IP Finder**</a> | Display your public IP address in a simple web page and notify on change. | 🟩🟩🟩🟩🟩 100% |
 | 🔍 <a href="https://navchandar.github.io/lab/smart-dom-inspector/" target="_blank">**Smart DOM Inspector**</a> | Render HTML, inspect DOM elements, and generate CSS, XPath locators | 🟩🟩🟩🟩🟩 100% |
 | 💼 <a href="https://navchandar.github.io/lab/jobs/" target="_blank">**Job Listings**</a> | Identify latest job posts and classify them to be sortable and searchable | 🟩🟩🟩🟩🟩 100% |
+| 🗺️ <a href="https://navchandar.github.io/lab/serviceability/" target="_blank">**Serviceability Map**</a> | Identify and visualize the delivery coverage for major platforms using an interactive Map | 🟩🟩⬜⬜⬜ 40% |
 
 
 ### Status 
@@ -37,6 +38,8 @@ Each project is lightweight, mobile-friendly, and hosted via GitHub Pages, made 
 [![Sanity Check](https://github.com/navchandar/lab/actions/workflows/validate.yml/badge.svg)](https://github.com/navchandar/lab/actions/workflows/validate.yml)
 [![Deployment Status](https://github.com/navchandar/lab/actions/workflows/pages/pages-build-deployment/badge.svg)](https://github.com/navchandar/lab/actions/workflows/pages/pages-build-deployment)
 
+[![Fetch Jobs](https://github.com/navchandar/lab/actions/workflows/fetch-jobs.yml/badge.svg)](https://github.com/navchandar/lab/actions/workflows/fetch-jobs.yml)
+[![Generate Maps](https://github.com/navchandar/lab/actions/workflows/generate-maps.yml/badge.svg)](https://github.com/navchandar/lab/actions/workflows/generate-maps.yml)
 
 ### Maintained By:
 <a style="display:inline-block;" href="https://navchandar.github.io/">Naveenchandar</a>
