@@ -15,7 +15,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 DATA_DIR = PROJECT_ROOT / "data"
 # Define the full file paths
 INPUT_FILE = DATA_DIR / "pincodes_latlng.json"
-OUTPUT_FILE = DATA_DIR / "availability.json"
+OUTPUT_FILE = DATA_DIR / "availability_bb.json"
 
 SAVE_INTERVAL = 10
 
