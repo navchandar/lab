@@ -1,7 +1,7 @@
 
 # 🔼 Shape Explorer
 
-Shape Explorer - A fun and interactive way for kids to learn and identify basic shapes with random colors.
+A fun and interactive way for kids to learn and identify basic shapes with random colors.
 
 
 [https://navchandar.github.io/lab/shapes/](https://navchandar.github.io/lab/shapes/)
@@ -9,7 +9,7 @@ Shape Explorer - A fun and interactive way for kids to learn and identify basic 
 
 
 ## Features
-- Interactive shape display
+- Interactive shapes display
 - Random color generation for each shape
 - Educational tool for learning basic shapes
 - Mobile-friendly and kid-friendly design
