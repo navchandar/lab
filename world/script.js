@@ -39,20 +39,23 @@ const hoverGrad = defs
   .append("radialGradient")
   .attr("id", "hoverGradient")
   .attr("gradientUnits", "userSpaceOnUse")
-  .attr("r", "50%");
+  .attr("r", "0%");
 
-// We use stop-opacity to animate the fade-in via D3 instead of CSS
-const hoverStop1 = hoverGrad
+// Both stops stay fully opaque: the outer stop is the normal country fill, so
+// the hover glow is animated by growing the radius (r = 0 paints only the
+// outer stop). Fading stop-opacity made countries flash transparent.
+const HOVER_RADIUS = "50%";
+hoverGrad
   .append("stop")
   .attr("offset", "0%")
   .attr("stop-color", "var(--country-hover)")
-  .attr("stop-opacity", 0.5); // Start invisible
+  .attr("stop-opacity", 1);
 
-const hoverStop2 = hoverGrad
+hoverGrad
   .append("stop")
   .attr("offset", "100%")
   .attr("stop-color", "var(--country-fill)")
-  .attr("stop-opacity", 0.5); // Start invisible
+  .attr("stop-opacity", 1);
 
 // Active Gradient (Stronger contrast for the click)
 const activeGrad = defs
@@ -179,8 +182,12 @@ Promise.all([d3.json(dataUrl), d3.json(country)])
           if (!el.classed("hovering")) {
             el.style("fill", "url(#hoverGradient)");
             el.classed("hovering", true);
-            hoverStop1.transition().duration(100).attr("stop-opacity", 1);
-            hoverStop2.transition().duration(200).attr("stop-opacity", 1);
+            hoverGrad
+              .interrupt()
+              .attr("r", "0%")
+              .transition()
+              .duration(200)
+              .attr("r", HOVER_RADIUS);
           }
           updateGradientPos(event, "#hoverGradient");
         }
@@ -192,26 +199,11 @@ Promise.all([d3.json(dataUrl), d3.json(country)])
         }
         const el = d3.select(this);
         el.classed("hovering", false);
-
-        // Fade the shared gradient out
-        hoverStop1
-          .interrupt()
-          .transition()
-          .duration(150)
-          .attr("stop-opacity", 0);
-        hoverStop2
-          .interrupt()
-          .transition()
-          .duration(150)
-          .attr("stop-opacity", 0);
-
-        // Using setTimeout securely locks the context to THIS specific country path
-        setTimeout(() => {
-          // Double check that the user didn't re-hover or click during the fade
-          if (!el.classed("hovering") && !el.classed("active")) {
-            el.style("fill", null); // Remove the url(#hoverGradient)
-          }
-        }, 150);
+        // Go straight back to the plain fill. The gradient is shared, so
+        // keeping it on this country would show the next country's glow.
+        if (!el.classed("active")) {
+          el.style("fill", null);
+        }
       })
       .on("click", function (event, d) {
         // stops the click from "falling through" the country into the ocean
@@ -234,8 +226,7 @@ Promise.all([d3.json(dataUrl), d3.json(country)])
 
         // Reset the hover styles immediately on click
         el.classed("hovering", false);
-        hoverStop1.interrupt().attr("stop-opacity", 0.75);
-        hoverStop2.interrupt().attr("stop-opacity", 0.75);
+        hoverGrad.interrupt().attr("r", "0%");
         el.classed("active", true);
         el.style("fill", "url(#activeGradient)");
 
