@@ -1,4 +1,4 @@
-// version=v2026.11.17
+// version=v2026.12.31
 
 const IGNORED_DIRS = [".git",".github","config","node_modules","__pycache__","Lychee","stefanzweifel",".ruff_cache","ruff_cache"];
 
