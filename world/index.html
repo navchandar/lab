@@ -285,6 +285,16 @@
         }
       }
 
+      /* settings.css stops every animation under reduced motion. Keep the
+         plane orbiting (slower, steady speed) so loading still shows progress. */
+      @media (prefers-reduced-motion: reduce) {
+        .orbit {
+          animation-duration: 4s !important;
+          animation-timing-function: linear !important;
+          animation-iteration-count: infinite !important;
+        }
+      }
+
       #flag-img {
         /* Hidden until a country is clicked */
         display: none;
