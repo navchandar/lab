@@ -1,38 +1,39 @@
+"""
+Merges every insurer's excluded list into data/excluded.json, geocodes new or
+changed hospitals (Google Maps, with BigBasket place search as a fallback),
+removes duplicates and updates the counts in data/sources.json.
+
+Needs the GMAPS_API_KEY environment variable. Safe to re-run: existing
+coordinates are reused and progress is saved every SAVE_INTERVAL lookups.
+"""
+
 import difflib
-import json
-import logging
 import os
 import re
-import shutil
 import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-
-# --- Configuration & Logging ---
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%H:%M:%S",
+from common import (
+    DATA_DIR,
+    NETWORK_ERRORS,
+    SOURCES_FILE,
+    USER_AGENT,
+    create_session,
+    get_logger,
+    load_json,
+    remove_file,
+    run_script,
+    save_json,
 )
-logger = logging.getLogger("GeocodingPipeline")
+from common.config import EXCLUDED_SUFFIX, excluded_output_path, network_output_path
 
-# Paths
-SCRIPT_DIR = (
-    Path(__file__).resolve().parent
-    if "__file__" in globals()
-    else Path(Path.cwd() / "scripts").resolve()
-)
-PROJECT_ROOT = SCRIPT_DIR.parent
-DATA_DIR = PROJECT_ROOT / "data"
+logger = get_logger("GeocodingPipeline")
+
 OUTPUT_FILE = DATA_DIR / "excluded.json"
 TEMP_FILE = DATA_DIR / "excluded_processing.tmp.json"
-SOURCES_FILE = DATA_DIR / "sources.json"
 
 # API Config
 GMAPS_API_KEY = os.getenv("GMAPS_API_KEY")
@@ -41,28 +42,32 @@ GMAPS_FIND_PLACE_URL = (
     "https://maps.googleapis.com/maps/api/place/findplacefromtext/json"
 )
 GMAPS_PLACE_DETAILS_URL = "https://maps.googleapis.com/maps/api/place/details/json"
+API_TIMEOUT = 10  # seconds
 
 BB_AUTOCOMPLETE_URL = "https://www.bigbasket.com/places/v1/places/autocomplete/"
+BB_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Referer": "https://www.bigbasket.com/",
+    "Origin": "https://www.bigbasket.com",
+    "Accept": "application/json, text/plain, */*",
+}
 SAVE_INTERVAL = 10  # Save every N API calls
+
+# Network/JSON errors plus unexpected response shapes (missing keys, empty lists).
+API_ERRORS = NETWORK_ERRORS + (KeyError, IndexError, TypeError)
+
+HEALTH_PLACE_TYPES = ("hospital", "doctor", "health", "clinic", "pharmacy")
+PRECISE_LOCATION_TYPES = ("ROOFTOP", "RANGE_INTERPOLATED")
 
 
 class GeocodingPipeline:
     def __init__(self):
         self.data: dict[str, dict[str, Any]] = {}
-        self.session = self._init_session()
+        self.session = create_session(statuses=(429, 500, 502, 503, 504))
         self.api_hits = 0
         # Flag to disable place search if API key fails
         self.places_api_enabled = True
         self.city_coords_cache: dict[str, dict[str, float]] = {}
-
-    def _init_session(self) -> requests.Session:
-        """Configures a resilient HTTP session."""
-        session = requests.Session()
-        retries = Retry(
-            total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504]
-        )
-        session.mount("https://", HTTPAdapter(max_retries=retries))
-        return session
 
     # --- ID GENERATION ---
     def generate_unique_id(self, name: str, pin: str, city: str) -> str:
@@ -88,26 +93,16 @@ class GeocodingPipeline:
             logger.info("No existing output file found. Starting fresh.")
             return
 
-        try:
-            with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
-                raw_list = json.load(f)
-            for item in raw_list:
-                # Reconstruct ID to map back to dictionary
-                uid = self.generate_unique_id(
-                    item.get("name"), item.get("pincode"), item.get("city")
-                )
-                self.data[uid] = item
-                # Ensure internal flag is False by default
-                self.data[uid]["_needs_update"] = False
-            logger.info(f"Loaded {len(self.data)} existing records.")
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
-            logger.error(f"Failed to load existing data: {e}")
+        raw_list = load_json(OUTPUT_FILE, default=[])
+        for item in raw_list if isinstance(raw_list, list) else []:
+            # Reconstruct ID to map back to dictionary
+            uid = self.generate_unique_id(
+                item.get("name"), item.get("pincode"), item.get("city")
+            )
+            self.data[uid] = item
+            # Ensure internal flag is False by default
+            self.data[uid]["_needs_update"] = False
+        logger.info(f"Loaded {len(self.data)} existing records.")
 
     # --- MERGE LOGIC ---
     def merge_sources(self):
@@ -115,7 +110,7 @@ class GeocodingPipeline:
         Reads source files, adds new records, and marks existing ones for
         update if Address changed or Accuracy is LOW.
         """
-        source_files = list(DATA_DIR.glob("*Excluded_Hospitals_List.json"))
+        source_files = list(DATA_DIR.glob(f"*{EXCLUDED_SUFFIX.strip()}"))
         if not source_files:
             logger.warning("No source files found in data directory.")
             return
@@ -123,28 +118,28 @@ class GeocodingPipeline:
         logger.info(f"Merging data from {len(source_files)} source files...")
         # Track IDs present in the current source files
         active_source_uids = set()
+        unreadable_files = []
 
         for file_path in source_files:
-            company_name = file_path.name.replace(
-                " Excluded_Hospitals_List.json", ""
-            ).strip()
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    source_data = json.load(f)
-                for record in source_data:
-                    uid = self._process_source_record(record, company_name)
-                    if uid:
-                        active_source_uids.add(uid)
-            except (
-                requests.RequestException,
-                ValueError,
-                KeyError,
-                json.JSONDecodeError,
-                TypeError,
-            ) as e:
-                logger.error(f"Error reading {file_path.name}: {e}")
+            company_name = file_path.name.replace(EXCLUDED_SUFFIX, "").strip()
+            source_data = load_json(file_path)
+            if not isinstance(source_data, list):
+                logger.error(f"Skipping {file_path.name}: not a list of records.")
+                unreadable_files.append(file_path.name)
+                continue
+            for record in source_data:
+                uid = self._process_source_record(record, company_name)
+                if uid:
+                    active_source_uids.add(uid)
 
         # --- PRUNING LOGIC ---
+        if unreadable_files:
+            # Pruning now would drop every hospital that only the unreadable
+            # file(s) list, so keep the existing records until they are fixed.
+            logger.warning(
+                f"Not pruning: could not read {', '.join(unreadable_files)}."
+            )
+            return
         # Identify IDs in self.data that were NOT found in the current sources
         existing_ids = list(self.data.keys())
         removed_count = 0
@@ -224,7 +219,7 @@ class GeocodingPipeline:
         return uid
 
     # --- GEOCODING HELPERS ---
-    def _get_city_coordinates(self, city: str, state: str) -> dict[str, float]:
+    def _get_city_coordinates(self, city: str, state: str) -> dict[str, float] | None:
         key = f"{city}|{state}".lower()
         if key in self.city_coords_cache:
             return self.city_coords_cache[key]
@@ -234,7 +229,9 @@ class GeocodingPipeline:
         params = {"address": query, "key": GMAPS_API_KEY}
 
         try:
-            resp = self.session.get(GMAPS_GEOCODE_URL, params=params, timeout=10)
+            resp = self.session.get(
+                GMAPS_GEOCODE_URL, params=params, timeout=API_TIMEOUT
+            )
             data = resp.json()
             if data["status"] == "OK":
                 loc = data["results"][0]["geometry"]["location"]
@@ -242,13 +239,7 @@ class GeocodingPipeline:
                 self.city_coords_cache[key] = result
                 logger.info(f"Cached City Coords for {city}: {result}")
                 return result
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
+        except API_ERRORS as e:
             logger.warning(f"City Geocode failed for {city}: {e}")
 
         # Cache failure as None, Don't retry request for same location
@@ -272,7 +263,9 @@ class GeocodingPipeline:
         }
 
         try:
-            resp = self.session.get(GMAPS_PLACE_DETAILS_URL, params=params, timeout=10)
+            resp = self.session.get(
+                GMAPS_PLACE_DETAILS_URL, params=params, timeout=API_TIMEOUT
+            )
             data = resp.json()
             if data.get("status") == "OK":
                 loc = (
@@ -286,51 +279,28 @@ class GeocodingPipeline:
                     "accuracy": "HIGH",
                     "place_id": place_id,  # Store ID for future reference
                 }
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
+        except API_ERRORS as e:
             logger.warning(f"Place Details API failed: {e}")
         return None
 
     def _search_bb_places(self, query: str) -> dict[str, Any] | None:
-        """
-        Uses fresh UUID for every request to mimic unique user session.
-        """
-        # Generate a random UUID v4, just like the JS code: token: uuidv4()
-        token = str(uuid.uuid4())
-        # Store current session headers
-        def_headers = self.session.headers.copy()
-        params = {"inputText": query, "token": token}
+        """First BigBasket place prediction for the query, or None."""
+        # A fresh UUID per request, like the site's own JS (token: uuidv4()),
+        # so each lookup looks like a separate user session.
+        params = {"inputText": query, "token": str(uuid.uuid4())}
         try:
-            self.session.headers.update(
-                {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
-                    "Referer": "https://www.bigbasket.com/",
-                    "Origin": "https://www.bigbasket.com",
-                    "Accept": "application/json, text/plain, */*",
-                }
+            resp = self.session.get(
+                BB_AUTOCOMPLETE_URL,
+                params=params,
+                headers=BB_HEADERS,
+                timeout=API_TIMEOUT,
             )
-            resp = self.session.get(BB_AUTOCOMPLETE_URL, params=params, timeout=10)
             if resp.status_code == 200:
-                data = resp.json()
-                predictions = data.get("predictions", [])
+                predictions = resp.json().get("predictions") or []
                 if predictions:
                     return predictions[0]
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
+        except API_ERRORS as e:
             logger.warning(f"BB Search Error: {e}")
-        finally:
-            # Reset headers to default
-            self.session.headers = def_headers
         return None
 
     def _get_city_location_bias(self, city: str, state: str) -> str | None:
@@ -341,6 +311,24 @@ class GeocodingPipeline:
             bias_str = f"circle:20000@{loc['lat']},{loc['lng']}"
             return bias_str
         return None
+
+    def _geocode_address(self, address: str, components: str) -> dict | None:
+        """
+        One Geocoding API lookup. Returns lat/lng with accuracy HIGH (building
+        level) or LOW, or None if Google found nothing.
+        """
+        params = {"key": GMAPS_API_KEY, "address": address, "components": components}
+        resp = self.session.get(GMAPS_GEOCODE_URL, params=params, timeout=API_TIMEOUT)
+        data = resp.json()
+        if data["status"] != "OK":
+            return None
+        geometry = data["results"][0]["geometry"]
+        precise = geometry["location_type"] in PRECISE_LOCATION_TYPES
+        return {
+            "lat": geometry["location"]["lat"],
+            "lng": geometry["location"]["lng"],
+            "accuracy": "HIGH" if precise else "LOW",
+        }
 
     # --- GEOCODING MAIN LOGIC ---
     def fetch_geocoding(self, record: dict) -> dict[str, Any]:
@@ -377,7 +365,9 @@ class GeocodingPipeline:
                 place_params["locationbias"] = location_bias
 
             try:
-                resp = self.session.get(GMAPS_FIND_PLACE_URL, params=place_params)
+                resp = self.session.get(
+                    GMAPS_FIND_PLACE_URL, params=place_params, timeout=API_TIMEOUT
+                )
 
                 # Check for API Access Issues
                 if resp.status_code == 403:
@@ -397,16 +387,7 @@ class GeocodingPipeline:
                     elif status == "OK" and data.get("candidates"):
                         candidate = data["candidates"][0]
                         types = candidate.get("types", [])
-                        is_health = any(
-                            t in types
-                            for t in [
-                                "hospital",
-                                "doctor",
-                                "health",
-                                "clinic",
-                                "pharmacy",
-                            ]
-                        )
+                        is_health = any(t in types for t in HEALTH_PLACE_TYPES)
                         if is_health:
                             loc = candidate["geometry"]["location"]
                             logger.info(f"HIGH Accuracy (Places): {name}")
@@ -416,112 +397,52 @@ class GeocodingPipeline:
                                 "accuracy": "HIGH",
                                 "place_id": candidate["place_id"],
                             }
-            except (
-                requests.RequestException,
-                ValueError,
-                KeyError,
-                json.JSONDecodeError,
-                TypeError,
-            ) as e:
+            except API_ERRORS as e:
                 logger.warning(f"Places API call failed: {e}")
 
         # --- STRATEGY B: BB AutoComplete API ---
-        bb_query = f"{name}, {city}"
-        full_address = None
-        try:
-            if bb_result := self._search_bb_places(bb_query):
-                # 1. Try to use Place ID first
-                place_id = bb_result.get("place_id")
-                if place_id:
-                    details_result = self._fetch_gmaps_place_details(place_id)
-                    if details_result:
-                        accuracy = "HIGH"
-                        logger.info(f"HIGH Accuracy (BB PlaceID): {name}")
-                        return details_result
-
-                # 2. Fallback to using description text if ID failed or missing
-                full_address = bb_result.get("description")
-                logger.info(f"BB Text Match: {full_address}")
-                accuracy = "HIGH"
-            else:
-                logger.info("BB No Match. Using Raw Address.")
-                full_address = f"{address}, {city}, {state}"
-                accuracy = "LOW"
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
-            logger.error(f"BB Autocomplete failed: {e}")
-            full_address = f"{address}, {city}, {state}"
+        full_address = f"{address}, {city}, {state}"
+        bb_result = self._search_bb_places(f"{name}, {city}")
+        if bb_result:
+            # Prefer the Place ID; fall back to the description text
+            place_id = bb_result.get("place_id")
+            if place_id:
+                details_result = self._fetch_gmaps_place_details(place_id)
+                if details_result:
+                    logger.info(f"HIGH Accuracy (BB PlaceID): {name}")
+                    return details_result
+            full_address = bb_result.get("description") or full_address
+            logger.info(f"BB Text Match: {full_address}")
+        else:
+            logger.info("BB No Match. Using Raw Address.")
 
         # --- STRATEGY C: GEOCODING API (Fallback) ---
         comps = "country:IN"
         if pin and len(pin) == 6 and pin.isdigit():
             comps += f"|postal_code:{pin}"
 
-        # 2. Attempt 1: Strict Address Search
-        geo_params = {
-            "key": GMAPS_API_KEY,
-            "address": full_address,
-            "components": comps,
-        }
         best_result = {"lat": 0.0, "lng": 0.0, "accuracy": "Pending"}
-
         try:
-            # Attempt 1: Geocode the address string
-            resp = self.session.get(GMAPS_GEOCODE_URL, params=geo_params)
-            data = resp.json()
+            # Attempt 1: the address alone
+            result = self._geocode_address(full_address, comps)
+            if result and result["accuracy"] == "HIGH":
+                logger.info(f"HIGH Accuracy (Address): {name}")
+                return result
+            if result:
+                best_result = result
 
-            if data["status"] == "OK":
-                res = data["results"][0]
-                loc = res["geometry"]["location"]
-                loc_type = res["geometry"]["location_type"]
-                accuracy = (
-                    "HIGH" if loc_type in ["ROOFTOP", "RANGE_INTERPOLATED"] else "LOW"
-                )
-                if accuracy == "HIGH":
-                    logger.info(f"HIGH Accuracy (Address): {name}")
-                    return {"lat": loc["lat"], "lng": loc["lng"], "accuracy": accuracy}
-                # Save this result as a fallback
-                best_result = {
-                    "lat": loc["lat"],
-                    "lng": loc["lng"],
-                    "accuracy": accuracy,
-                }
+            # Attempt 2: name + address
+            result = self._geocode_address(f"{name}, {full_address}", comps)
+            if result and result["accuracy"] == "HIGH":
+                logger.info(f"HIGH Accuracy (Name+Address): {name}")
+                return result
 
-            # Attempt 2: Append name to address
-            geo_params["address"] = f"{name}, {full_address}"
-            resp = self.session.get(GMAPS_GEOCODE_URL, params=geo_params)
-            data = resp.json()
-
-            if data["status"] == "OK":
-                res = data["results"][0]
-                loc = res["geometry"]["location"]
-                loc_type = res["geometry"]["location_type"]
-                accuracy = (
-                    "HIGH" if loc_type in ["ROOFTOP", "RANGE_INTERPOLATED"] else "LOW"
-                )
-                if accuracy == "HIGH":
-                    logger.info(f"HIGH Accuracy (Name+Address): {name}")
-                    return {"lat": loc["lat"], "lng": loc["lng"], "accuracy": accuracy}
-
-            # 4. Fallback
-            # If both failed to get HIGH accuracy, return the result from Attempt 1 (Address)
-            # because 'Name' searches often default to City Center (very low accuracy) when not found.
+            # Neither was HIGH: prefer the address-only result, because name
+            # searches often fall back to the city centre when not found.
             if best_result["accuracy"] != "Pending":
                 logger.info(f"LOW Accuracy: {name}")
                 return best_result
-
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
+        except API_ERRORS as e:
             logger.error(f"Geocoding API failed: {e}")
 
         # --- STRATEGY D: CITY LOCATION FALLBACK ---
@@ -759,104 +680,55 @@ class GeocodingPipeline:
         total = count_spatial + count_text
         logger.info(f"Deduplication Complete. Total Merged: {total}")
 
+    @staticmethod
+    def _update_count(source: dict, key: str, list_path: Path) -> bool:
+        """Sets source[key] to the length of the list file. Returns True if it changed."""
+        if not list_path.exists():
+            return False
+        data = load_json(list_path)
+        if not isinstance(data, list):
+            return False
+        count = len(data)
+        logger.info(f"{source['company']} {key}: {count}")
+        if source.get(key) == count:
+            return False
+        source[key] = count
+        return True
+
     def enrich_source_metadata(self):
-        """
-        Updates sources.json with counts of Excluded and Network hospitals.
-        Matches files in data/ directory to companies in sources.json.
-        """
-        if not SOURCES_FILE.exists():
-            logger.warning("sources.json not found. Skipping metadata enrichment.")
+        """Updates sources.json with each company's excluded/network hospital counts."""
+        sources = load_json(SOURCES_FILE)
+        if not isinstance(sources, list):
+            logger.warning(
+                "sources.json missing or invalid. Skipping metadata enrichment."
+            )
             return
 
-        try:
-            with open(SOURCES_FILE, "r", encoding="utf-8") as f:
-                sources = json.load(f)
+        updated = False
+        for source in sources:
+            company = source.get("company") if isinstance(source, dict) else None
+            if not company:
+                continue
+            excluded_path = excluded_output_path(company)
+            if not excluded_path.exists():
+                logger.error(f"No excluded file found for {company}.")
+            updated |= self._update_count(source, "excluded_count", excluded_path)
+            # Network lists aren't produced yet; counted once they exist.
+            updated |= self._update_count(
+                source, "network_count", network_output_path(company)
+            )
 
-            updated = False
-            for source in sources:
-                company = source.get("company")
-                if not company:
-                    continue
-
-                # 1. Count Excluded Hospitals
-                excluded_file = DATA_DIR / f"{company} Excluded_Hospitals_List.json"
-                if excluded_file.exists():
-                    try:
-                        with open(excluded_file, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                            count = len(data)
-                            if (
-                                source.get("excluded_count")
-                                and source.get("excluded_count") != count
-                            ):
-                                source["excluded_count"] = count
-                                updated = True
-                            if "excluded_count" not in source:
-                                source["excluded_count"] = count
-                                updated = True
-                            logger.info(f"{company} Excluded Count: {count}")
-
-                    except (
-                        requests.RequestException,
-                        ValueError,
-                        KeyError,
-                        json.JSONDecodeError,
-                        TypeError,
-                    ) as e:
-                        logger.error(f"Error reading {excluded_file.name}: {e}")
-                else:
-                    logger.error(f"No excluded file found for {company}.")
-
-                # 2. Count Network Hospitals (Future proofing)
-                network_file = DATA_DIR / f"{company} Network_Hospitals_List.json"
-                if network_file.exists():
-                    try:
-                        with open(network_file, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                            count = len(data)
-                            if (
-                                source.get("network_count")
-                                and source.get("network_count") != count
-                            ):
-                                source["network_count"] = count
-                                updated = True
-                            if "network_count" not in source:
-                                source["network_count"] = count
-                                updated = True
-                            logger.info(f"{company} Network Count: {count}")
-                    except (
-                        requests.RequestException,
-                        ValueError,
-                        KeyError,
-                        json.JSONDecodeError,
-                        TypeError,
-                    ) as e:
-                        logger.error(f"Error reading {network_file.name}: {e}")
-                else:
-                    logger.error(f"No network file found for {company}.")
-
-            if updated:
-                with open(SOURCES_FILE, "w", encoding="utf-8") as f:
-                    json.dump(sources, f, indent=4, ensure_ascii=False)
-                logger.info("Successfully updated sources.json with hospital counts.")
-            else:
-                logger.info("No changes needed in sources.json.")
-
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
-            logger.error(f"Failed to enrich source metadata: {e}")
+        if not updated:
+            logger.info("No changes needed in sources.json.")
+        elif save_json(SOURCES_FILE, sources):
+            logger.info("Successfully updated sources.json with hospital counts.")
 
     # --- RUNNER ---
-    def run(self):
+    def run(self) -> bool:
         """Main Execution Flow"""
         if not GMAPS_API_KEY:
             logger.error("CRITICAL: GMAPS_API_KEY not found.")
-            return
+            return False
 
         # 1. Load State
         self.load_existing_data()
@@ -877,9 +749,9 @@ class GeocodingPipeline:
             logger.info("No records need geocoding.")
             # Even if no geocoding is needed, try to deduplicate
             self.deduplicate_data()
-            self.save_to_disk(is_final=True)
+            saved = self.save_to_disk(is_final=True)
             self.enrich_source_metadata()
-            return
+            return saved
 
         logger.info(f"Starting geocoding for {total} records...")
         for i, (uid, record) in enumerate(pending_items):
@@ -910,16 +782,17 @@ class GeocodingPipeline:
             # Save periodically
             if self.api_hits % SAVE_INTERVAL == 0:
                 self.save_to_disk(is_final=False)
-                logger.info(f"Progress: {i+1}/{total} processed...")
+                logger.info(f"Progress: {i + 1}/{total} processed...")
             # Rate limit
             time.sleep(0.1)
 
         # Clean up duplicates and save the data
         self.deduplicate_data()
-        self.save_to_disk(is_final=True)
+        saved = self.save_to_disk(is_final=True)
         self.enrich_source_metadata()
+        return saved
 
-    def save_to_disk(self, is_final: bool = False):
+    def save_to_disk(self, is_final: bool = False) -> bool:
         """Saves dictionary to JSON list, removing internal flags."""
 
         # Convert dict to list
@@ -952,22 +825,16 @@ class GeocodingPipeline:
             return (is_invalid, pin, name)
 
         clean_list.sort(key=get_sort_key)
-        try:
-            with open(TEMP_FILE, "w", encoding="utf-8") as f:
-                json.dump(clean_list, f, indent=4, ensure_ascii=False)
-            if is_final:
-                shutil.move(str(TEMP_FILE), str(OUTPUT_FILE))
-                logger.info(f"Saved {len(clean_list)} records to {OUTPUT_FILE}")
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
-            logger.error(f"Failed to save data: {e}")
+
+        if not is_final:
+            # Progress checkpoint only; excluded.json is replaced at the end.
+            return save_json(TEMP_FILE, clean_list)
+        if not save_json(OUTPUT_FILE, clean_list):
+            return False
+        remove_file(TEMP_FILE)
+        logger.info(f"Saved {len(clean_list)} records to {OUTPUT_FILE}")
+        return True
 
 
 if __name__ == "__main__":
-    pipeline = GeocodingPipeline()
-    pipeline.run()
+    run_script(GeocodingPipeline().run)

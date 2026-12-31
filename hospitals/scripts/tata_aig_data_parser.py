@@ -1,328 +1,156 @@
-import io
-import json
-import logging
+"""Tata AIG: 'Excluded Provider' PDF linked from the landing page."""
+
 import re
-from pathlib import Path
-from typing import Any
 from urllib.parse import urljoin
 
-import pdfplumber
 import requests
 from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-# --- Configuration & Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%H:%M:%S",
+from common import (
+    NETWORK_ERRORS,
+    USER_AGENT,
+    clean_text,
+    create_session,
+    fetch_bytes,
+    find_pincode_index,
+    get_logger,
+    get_source_url,
+    run_script,
+    save_records,
 )
-logger = logging.getLogger(__name__)
+from common.pdf import PDF_ERRORS, open_pdf
 
-# --- Paths ---
 COMPANY = "Tata AIG"
-SCRIPT_DIR = (
-    Path(__file__).resolve().parent
-    if "__file__" in globals()
-    else Path(Path.cwd() / "scripts").resolve()
-)
-PROJECT_ROOT = SCRIPT_DIR.parent
-DATA_DIR = PROJECT_ROOT / "data"
-SOURCE_FILE = DATA_DIR / "sources.json"
-OUTPUT_FILENAME = DATA_DIR / (COMPANY + " Excluded_Hospitals_List.json")
+logger = get_logger(__name__)
 
-# Ensure data directory exists
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-# --- Constants ---
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+    "User-Agent": USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 }
 
-
-def get_source_url(company_name: str, url_key: str) -> str:
-    url = ""
-    try:
-        if SOURCE_FILE.exists():
-            with open(SOURCE_FILE, "r", encoding="utf-8") as f:
-                source_list = json.load(f)
-                for i in source_list:
-                    if i.get("company") == company_name:
-                        url = i.get(url_key, "")
-                        break
-        else:
-            logger.warning(f"Source file not found at {SOURCE_FILE}")
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
-        logger.error(f"Error reading JSON source file: {e}")
-    if not url:
-        logger.warning(f"No {url_key} found for {company_name} in sources.json")
-    return url
-
-
-def get_session() -> requests.Session:
-    """Creates a resilient session with retries."""
-    session = requests.Session()
-    session.headers.update(HEADERS)
-    retries = Retry(
-        total=3,
-        backoff_factor=1,
-        status_forcelist=[500, 502, 503, 504],
-    )
-    session.mount("https://", HTTPAdapter(max_retries=retries))
-    return session
-
-
-def clean_text(text: Any) -> str:
-    """Standardizes text: removes newlines, trims whitespace."""
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", str(text)).strip()
+# Looser than the default grid settings: Tata's PDF has broken/misaligned lines.
+TABLE_SETTINGS = {
+    "vertical_strategy": "lines",
+    "horizontal_strategy": "lines",
+    "snap_tolerance": 5,
+    "join_tolerance": 5,  # Joins dashed/broken lines
+    "intersection_tolerance": 10,  # Corners that don't quite touch
+}
 
 
 def fetch_pdf_url(session: requests.Session, url: str) -> str | None:
-    """
-    Scrapes the landing page to find the 'Excluded Provider' PDF link.
-    """
+    """Finds the excluded-provider PDF link on the landing page."""
     logger.info(f"Scraping landing page: {url}")
     try:
         response = session.get(url, timeout=30)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-
-        # Strategy 1: Look for link text containing specific keywords
-        # The site usually says "Click here to know the list Of Excluded Provider"
-        target_link = soup.find("a", string=lambda t: t and "here" in t.lower())
-
-        # Strategy 2: Fallback to searching hrefs for .pdf
-        if not target_link:
-            logger.info("Text search failed. Searching all PDF links...")
-            links = soup.find_all("a", href=True)
-            for link in links:
-                if link["href"].endswith(".pdf") and "excluded" in link["href"].lower():
-                    target_link = link
-                    break
-
-        if target_link:
-            relative_url = target_link["href"]
-            # Ensure absolute URL
-            full_url = urljoin(url, relative_url)
-            logger.info(f"Found PDF URL: {full_url}")
-            return full_url
-
-        logger.error("Could not find the Excluded Provider PDF link on the page.")
-        return None
-
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
+    except NETWORK_ERRORS as e:
         logger.error(f"Error fetching PDF URL: {e}")
         return None
 
+    soup = BeautifulSoup(response.text, "html.parser")
+    # The link text is usually "Click here to know the list Of Excluded Provider"
+    target_link = soup.find("a", string=lambda t: t and "here" in t.lower())
+    if not target_link:
+        logger.info("Text search failed. Searching all PDF links...")
+        target_link = next(
+            (
+                link
+                for link in soup.find_all("a", href=True)
+                if link["href"].endswith(".pdf") and "excluded" in link["href"].lower()
+            ),
+            None,
+        )
 
-def download_pdf(session: requests.Session, url: str) -> bytes | None:
-    logger.info("Downloading PDF...")
-    try:
-        response = session.get(url, timeout=60)
-        response.raise_for_status()
-        return response.content
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
-        logger.error(f"Download failed: {e}")
+    if target_link and target_link.get("href"):
+        full_url = urljoin(url, target_link["href"])
+        logger.info(f"Found PDF URL: {full_url}")
+        return full_url
+
+    logger.error("Could not find the Excluded Provider PDF link on the page.")
+    return None
+
+
+def row_to_record(row: list[str]) -> dict | None:
+    """
+    Maps a row [Sl, Rohini ID, Name, Address, City, State, Pin, Date] to a
+    record, anchoring on the PIN code since columns sometimes merge.
+    """
+    row_str = " ".join(row).upper()
+    if "PROVIDER" in row_str or "PIN CODE" in row_str:
+        return None  # Header
+
+    pin_idx = find_pincode_index(row)
+    if pin_idx == -1:
         return None
+
+    def cell(idx: int) -> str:
+        return row[idx] if 0 <= idx < len(row) else ""
+
+    # Cells before City hold: Sl, Rohini, Name, Address (some may be merged).
+    # Note: for pin_idx < 2 this is a negative slice; kept as-is to keep output unchanged.
+    leftover = row[: pin_idx - 2]
+    if len(leftover) >= 4:
+        name, address = leftover[2], leftover[3]
+    elif len(leftover) == 3:  # Sl+Rohini merged
+        name, address = leftover[1], leftover[2]
+    elif len(leftover) == 2:  # Bad merge; best guess
+        name, address = leftover[0], leftover[1]
+    else:
+        name, address = "", ""
+
+    # Sl No sometimes merges into the name ("45 Dr. Savla")
+    if name and re.match(r"^\d+\s", name):
+        split_name = re.split(r"^\d+\s+", name, maxsplit=1)
+        if len(split_name) > 1:
+            name = split_name[1]
+
+    if not name:
+        return None
+    return {
+        "Hospital Name": name,
+        "Address": address,
+        "City": cell(pin_idx - 2),
+        "State": cell(pin_idx - 1),
+        "Pin Code": row[pin_idx],
+        "Effective Date": cell(pin_idx + 1),
+    }
 
 
 def parse_pdf_content(pdf_bytes: bytes) -> list[dict]:
-    """
-    Extracts table data using grid lines and anchor-based mapping.
-    """
-    data_list = []
-
-    # IMPROVED SETTINGS:
-    # Increased tolerances allow detection of lines that are slightly broken or misaligned.
-    table_settings = {
-        "vertical_strategy": "lines",
-        "horizontal_strategy": "lines",
-        "snap_tolerance": 5,  # Higher tolerance for snapping lines
-        "join_tolerance": 5,  # Joins dashed/broken lines
-        "intersection_tolerance": 10,  # For corners that don't touch perfectly
-    }
-
+    records = []
     try:
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        with open_pdf(pdf_bytes) as pdf:
             logger.info(f"Parsing {len(pdf.pages)} pages...")
-
             for i, page in enumerate(pdf.pages):
-                # Crop header on page 1
-                target_page = page
-                if i == 0:
-                    width = page.width
-                    height = page.height
-                    target_page = page.crop((0, height * 0.01, width, height))
-
-                tables = target_page.extract_tables(table_settings)
-
-                for table in tables:
+                if i == 0:  # Trim the page-1 header
+                    page = page.crop((0, page.height * 0.01, page.width, page.height))
+                for table in page.extract_tables(TABLE_SETTINGS):
                     for row in table:
-                        clean_row = [clean_text(cell) for cell in row]
-
-                        # Skip headers/empty rows
-                        row_str = " ".join(clean_row).upper()
-                        if "PROVIDER" in row_str or "PIN CODE" in row_str:
-                            continue
-
-                        # --- ANCHOR BASED MAPPING ---
-                        # Instead of relying on index 0, 1, 2... we look for the Pincode.
-                        # The PDF structure is: [Sl, Rohini, Name, Addr, City, State, Pin, Date]
-
-                        # 1. Find Pincode Index (It's a 6-digit number usually near the end)
-                        pin_idx = -1
-                        for idx, cell in enumerate(clean_row):
-                            # Check if cell is exactly 6 digits
-                            if re.match(r"^\d{6}$", cell):
-                                pin_idx = idx
-                                break
-
-                        # If no strict 6-digit match, look for something that contains 6 digits
-                        if pin_idx == -1:
-                            for idx, cell in enumerate(clean_row):
-                                if re.search(r"\d{6}", cell):
-                                    pin_idx = idx
-                                    break
-
-                        if pin_idx == -1:
-                            continue  # Skip row if we can't find a Pincode anchor
-
-                        # 2. Extract relative to Pincode
-                        # [..., State, Pin, Date]
-                        pincode = clean_row[pin_idx]
-
-                        # Date is usually immediately after Pin
-                        effective_date = (
-                            clean_row[pin_idx + 1]
-                            if (pin_idx + 1) < len(clean_row)
-                            else ""
-                        )
-
-                        # State is immediately before Pin
-                        state = clean_row[pin_idx - 1] if (pin_idx - 1) >= 0 else ""
-
-                        # City is before State
-                        city = clean_row[pin_idx - 2] if (pin_idx - 2) >= 0 else ""
-
-                        # 3. Extract Name (The trickiest part)
-                        # Name is usually at index 2.
-                        # But if Sl No and Rohini merged (index 0), Name is at index 1.
-                        # Logic: Name is the first *long* text field after the ID columns.
-
-                        # Default assumption:
-                        # [0] Sl, [1] Rohini, [2] Name, [3] Address
-
-                        # Let's try to grab Name and Address based on what's left
-                        # We know indices 0 to (pin_idx - 3) contain: Sl, Rohini, Name, Address
-                        leftover_cells = clean_row[: pin_idx - 2]
-
-                        name = ""
-                        address = ""
-
-                        if len(leftover_cells) >= 4:
-                            # [Sl, Rohini, Name, Address] -> Ideal
-                            name = leftover_cells[2]
-                            address = leftover_cells[3]
-                        elif len(leftover_cells) == 3:
-                            # [Sl+Rohini, Name, Address] OR [Sl, Rohini, Name+Address]??
-                            # Usually Name is separate.
-                            name = leftover_cells[1]
-                            address = leftover_cells[2]
-                        elif len(leftover_cells) == 2:
-                            # [Sl+Rohini+Name?, Address] -> Bad merge
-                            name = leftover_cells[0]  # Fallback
-                            address = leftover_cells[1]
-
-                        # Final Cleanup
-                        # Sometimes Sl No merges into Name ("45 Dr. Savla")
-                        if name and re.match(r"^\d+\s", name):
-                            # Only split if it looks like a serial number (1-4 digits)
-                            split_name = re.split(r"^\d+\s+", name, maxsplit=1)
-                            if len(split_name) > 1:
-                                name = split_name[1]
-
-                        if name:
-                            data_list.append(
-                                {
-                                    "Hospital Name": name,
-                                    "Address": address,
-                                    "City": city,
-                                    "State": state,
-                                    "Pin Code": pincode,
-                                    "Effective Date": effective_date,
-                                }
-                            )
-
-        return data_list
-
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
+                        record = row_to_record([clean_text(cell) for cell in row])
+                        if record:
+                            records.append(record)
+    except PDF_ERRORS as e:
         logger.error(f"PDF Parsing Error: {e}")
         return []
+    return records
 
 
-def main():
-    session = get_session()
-
-    # 1. Fetch Dynamic URL
+def main() -> bool:
     target_url = get_source_url(COMPANY, "excluded_url")
-    pdf_url = fetch_pdf_url(session, target_url)
-    if not pdf_url:
-        return
+    if not target_url:
+        return False
 
-    # 2. Download
-    pdf_content = download_pdf(session, pdf_url)
+    with create_session(HEADERS) as session:
+        pdf_url = fetch_pdf_url(session, target_url)
+        pdf_content = fetch_bytes(session, pdf_url) if pdf_url else None
     if not pdf_content:
-        return
+        return False
 
-    # 3. Parse
-    cleaned_data = parse_pdf_content(pdf_content)
-    logger.info(f"Extracted {len(cleaned_data)} records.")
-
-    # 4. Save
-    if cleaned_data:
-        try:
-            with open(OUTPUT_FILENAME, "w", encoding="utf-8") as f:
-                json.dump(cleaned_data, f, indent=4, ensure_ascii=False)
-            logger.info(f"Saved to {OUTPUT_FILENAME}")
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            json.JSONDecodeError,
-            TypeError,
-        ) as e:
-            logger.error(f"Save failed: {e}")
-    else:
-        logger.warning("No records extracted.")
+    records = parse_pdf_content(pdf_content)
+    logger.info(f"Extracted {len(records)} records.")
+    return save_records(COMPANY, records)
 
 
 if __name__ == "__main__":
-    main()
+    run_script(main)

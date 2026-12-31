@@ -1,47 +1,25 @@
-import io
-import json
-import logging
+"""HDFC ERGO: excluded-hospitals PDF linked from the cashless-network page."""
+
 import re
-from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-import pdfplumber
-import requests
 from bs4 import BeautifulSoup
-from requests.exceptions import RequestException
 
-# --- Configuration & Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%H:%M:%S",
+from common import (
+    USER_AGENT,
+    clean_cell,
+    create_session,
+    fetch_bytes,
+    get_logger,
+    get_source_url,
+    run_script,
+    save_records,
 )
-logger = logging.getLogger(__name__)
+from common.pdf import PDF_ERRORS, open_pdf
 
-# --- Project Paths ---
 COMPANY = "HDFC ERGO"
-SCRIPT_DIR = (
-    Path(__file__).resolve().parent
-    if "__file__" in globals()
-    else Path(Path.cwd() / "scripts").resolve()
-)
-PROJECT_ROOT = SCRIPT_DIR.parent
-DATA_DIR = PROJECT_ROOT / "data"
-SOURCE_FILE = DATA_DIR / "sources.json"
-OUTPUT_FILENAME = DATA_DIR / (COMPANY + " Excluded_Hospitals_List.json")
-
-# Ensure data directory exists
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-# --- Constants ---
-HEADERS_UA = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/91.0.4472.124 Safari/537.36"
-    )
-}
+logger = get_logger(__name__)
 
 # --- Header Normalization Map ---
 # Standardized Names for Values to extract found in PDFs (case-insensitive).
@@ -93,13 +71,6 @@ HEADER_ALIASES = {
 }
 
 
-def clean_text(text: Any) -> str:
-    """Standardizes text: removes newlines, trims whitespace, handles None."""
-    if not text:
-        return ""
-    return str(text).replace("\n", " ").strip()
-
-
 def get_standard_header_name(raw_header: str) -> str:
     """
     Maps a raw header name (e.g., 'PROVIDER NAME') to a standard key (e.g., 'Hospital Name').
@@ -126,84 +97,31 @@ def get_standard_header_name(raw_header: str) -> str:
         return "Sr. No."
 
     # Fallback
-    clean_header = clean_text(raw_header).upper().strip()
+    clean_header = clean_cell(raw_header).upper().strip()
     # If no match found, return a generic cleaned version
     return clean_header.title() if clean_header else "Extra_Col"
-
-
-def get_source_url(company_name: str, url_key: str) -> str:
-    url = ""
-    try:
-        if SOURCE_FILE.exists():
-            with open(SOURCE_FILE, "r", encoding="utf-8") as f:
-                source_list = json.load(f)
-                for i in source_list:
-                    if i.get("company") == company_name:
-                        url = i.get(url_key, "")
-                        break
-        else:
-            logger.warning(f"Source file not found at {SOURCE_FILE}")
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
-        logger.error(f"Error reading JSON source file: {e}")
-    if not url:
-        logger.warning(f"No {url_key} found for {company_name} in sources.json")
-    return url
-
-
-def fetch_url_content(url: str) -> bytes | None:
-    try:
-        logger.info(f"Fetching URL: {url}")
-        response = requests.get(url, headers=HEADERS_UA, timeout=30)
-        response.raise_for_status()
-        return response.content
-    except RequestException as e:
-        logger.error(f"Network error fetching {url}: {e}")
-        return None
 
 
 def find_pdf_link(
     base_url: str, html_content: bytes, search_keyword: str = "exclude"
 ) -> str | None:
-    try:
-        soup = BeautifulSoup(html_content, "html.parser")
-
-        # 1. Search by Text
+    """Link whose text (or, failing that, href) contains the keyword."""
+    soup = BeautifulSoup(html_content, "html.parser")
+    link_tag = soup.find(
+        "a", string=lambda text: text and search_keyword in text.lower()
+    )
+    if not link_tag:
+        logger.info("Keyword not found in text, checking hrefs...")
         link_tag = soup.find(
-            "a", string=lambda text: text and search_keyword in text.lower()
+            "a", href=lambda href: href and search_keyword in href.lower()
         )
 
-        # 2. Search by Href
-        if not link_tag:
-            logger.info("Keyword not found in text, checking hrefs...")
-            link_tag = soup.find(
-                "a", href=lambda href: href and search_keyword in href.lower()
-            )
+    if link_tag and link_tag.get("href"):
+        href = link_tag["href"]
+        return href if href.startswith("http") else urljoin(base_url, href)
 
-        if link_tag and link_tag.get("href"):
-            relative_url = link_tag.get("href")
-            # Handle full URLs vs relative URLs
-            if relative_url.startswith("http"):
-                return relative_url
-            return urljoin(base_url, relative_url)
-
-        logger.warning(f"No PDF link found for keyword '{search_keyword}'")
-        return None
-
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
-        logger.error(f"Error parsing HTML: {e}")
-        return None
+    logger.warning(f"No PDF link found for keyword '{search_keyword}'")
+    return None
 
 
 def extract_raw_data_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
@@ -214,7 +132,7 @@ def extract_raw_data_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
     headers = []
 
     try:
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        with open_pdf(pdf_bytes) as pdf:
             logger.info(f"Processing PDF with {len(pdf.pages)} pages...")
 
             for i, page in enumerate(pdf.pages):
@@ -239,7 +157,7 @@ def extract_raw_data_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
                 else:
                     # Skip repeated header rows on subsequent pages
                     # We check if the current row 0 matches our detected headers (loosely)
-                    current_first_row_raw = [clean_text(x) for x in table[0]]
+                    current_first_row_raw = [clean_cell(x) for x in table[0]]
                     # A simplistic check: if "Sr. No." or "Hospital Name" is in the first row
                     if any(
                         x.upper() in ["SR. NO.", "PROVIDER NAME", "HOSPITAL NAME"]
@@ -250,7 +168,6 @@ def extract_raw_data_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
                         data = table
 
                 # --- Row Extraction ---
-                print(data[0])
                 for row in data:
                     if not any(row):  # Skip completely empty rows
                         continue
@@ -271,13 +188,7 @@ def extract_raw_data_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
 
         return all_rows
 
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
+    except PDF_ERRORS as e:
         logger.error(f"PDF Processing error: {e}")
         return []
 
@@ -304,7 +215,7 @@ def merge_fragmented_rows(raw_data: list[dict[str, Any]]) -> list[dict[str, Any]
 
     for row in raw_data:
         # Get Sr. No. using the Standard Key
-        sr_no = clean_text(row.get("Sr. No."))
+        sr_no = clean_cell(row.get("Sr. No."))
 
         if sr_no:
             # New Valid Record
@@ -317,7 +228,7 @@ def merge_fragmented_rows(raw_data: list[dict[str, Any]]) -> list[dict[str, Any]
                 # Collect text from all columns except identifier ones
                 for key, val in row.items():
                     if val and key not in ["Sr. No.", "Hospital Name"]:
-                        fragment_text.append(clean_text(val))
+                        fragment_text.append(clean_cell(val))
 
                 # Append fragment text to a specific bucket in the parent row
                 # We use a special key 'Overflow_Text' to store this soup
@@ -417,7 +328,7 @@ def normalize_records(record: dict[str, Any]) -> dict[str, Any]:
     for key in keys_to_check:
         val = record.get(key)
         if val:
-            clean_val = clean_text(val)
+            clean_val = clean_cell(val)
             # Fix fused pins
             clean_val = fused_pin_pattern.sub(r"\1 \2", clean_val)
             # Remove double spaces
@@ -426,7 +337,7 @@ def normalize_records(record: dict[str, Any]) -> dict[str, Any]:
 
     # 3. Init Final Record
     final_record = {
-        "Hospital Name": clean_text(record.get("Hospital Name")),
+        "Hospital Name": clean_cell(record.get("Hospital Name")),
         "Address": None,
         "City": None,
         "State": None,
@@ -610,63 +521,45 @@ def cleanup_address_fields(record: dict[str, str]) -> dict[str, str]:
     return record
 
 
-def get_excluded_hospitals_data():
+def get_excluded_hospitals_data() -> bool:
     target_url = get_source_url(COMPANY, "excluded_url")
     if not target_url:
-        logger.error(f"No excluded_url found for {COMPANY} in sources.json")
-        return
+        return False
 
-    # 1. Fetch Landing Page
-    html_content = fetch_url_content(target_url)
-    if not html_content:
-        return
+    with create_session({"User-Agent": USER_AGENT}) as session:
+        # 1. Landing page -> PDF link
+        html_content = fetch_bytes(session, target_url, timeout=30)
+        if not html_content:
+            return False
+        parsed = urlparse(target_url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+        pdf_url = find_pdf_link(base_url, html_content, search_keyword="exclude")
+        if not pdf_url:
+            return False
 
-    # 2. Find PDF Link
-    base_url = f"{urlparse(target_url).scheme}://{urlparse(target_url).netloc}"
-    pdf_url = find_pdf_link(base_url, html_content, search_keyword="exclude")
-    if not pdf_url:
-        return
-
-    # 3. Download PDF
-    pdf_content = fetch_url_content(pdf_url)
+        # 2. Download PDF
+        pdf_content = fetch_bytes(session, pdf_url, timeout=30)
     if not pdf_content:
-        return
+        return False
 
-    # 4. Extract (with Dynamic Headers)
+    # 3. Extract (with dynamic headers), merge wrapped rows, normalize
     raw_data = extract_raw_data_from_pdf(pdf_content)
-
-    # 5. Merge Fragments
     merged_data = merge_fragmented_rows(raw_data)
     logger.info(f"Rows after merging: {len(merged_data)}")
-
-    # 6. Normalize & Clean
-    cleaned_data = [normalize_records(row) for row in merged_data]
-
-    # 7. Save the output
-    try:
-        with open(OUTPUT_FILENAME, "w", encoding="utf-8") as f:
-            json.dump(cleaned_data, f, indent=4, ensure_ascii=False)
-        logger.info(
-            f"Successfully saved {len(cleaned_data)} records to {OUTPUT_FILENAME}"
-        )
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        json.JSONDecodeError,
-        TypeError,
-    ) as e:
-        logger.error(f"Error saving JSON: {e}")
+    records = [normalize_records(row) for row in merged_data]
+    return save_records(COMPANY, records)
 
 
-def get_network_hospitals_data():
-    pass
+def get_network_hospitals_data() -> bool:
+    """Network (cashless) hospitals: not implemented yet."""
+    return True
 
 
-def main():
-    get_excluded_hospitals_data()
-    get_network_hospitals_data()
+def main() -> bool:
+    excluded_ok = get_excluded_hospitals_data()
+    network_ok = get_network_hospitals_data()
+    return excluded_ok and network_ok
 
 
 if __name__ == "__main__":
-    main()
+    run_script(main)

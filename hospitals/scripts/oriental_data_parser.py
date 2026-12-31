@@ -1,35 +1,39 @@
+"""Oriental Insurance: excluded-providers Excel file, downloaded via a real browser."""
+
 import difflib
-import json
-import logging
-import os
 import re
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from playwright.sync_api import sync_playwright
 
-# --- Configuration & Logging ---
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%H:%M:%S",
+from common import (
+    DATA_DIR,
+    SCRIPT_DIR,
+    excluded_output_path,
+    get_logger,
+    load_json,
+    remove_file,
+    run_script,
+    save_records,
 )
-logger = logging.getLogger(__name__)
+from common.browser import BROWSER_ERRORS, open_page
 
-# --- Paths ---
 COMPANY = "Oriental"
-SCRIPT_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
-DATA_DIR = SCRIPT_DIR.parent / "data"
-OUTPUT_JSON_FILE = DATA_DIR / (COMPANY + " Excluded_Hospitals_List.json")
+logger = get_logger(__name__)
+
+OUTPUT_JSON_FILE = excluded_output_path(COMPANY)
 EXCEL_FILE = SCRIPT_DIR / "Oriental_Excluded_List.xlsx"
-
-# Ensure data directory exists
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-# --- Constants ---
 TARGET_URL = "https://orientalinsurance.org.in/network-hospitals"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+# A corrupt or HTML-instead-of-Excel download raises BadZipFile in openpyxl.
+EXCEL_ERRORS = (OSError, ValueError, KeyError, zipfile.BadZipFile)
 
 # List of Correct State Names (Source of Truth)
 INDIAN_STATES = [
@@ -154,9 +158,7 @@ class ReferenceDataManager:
         self.data_dir = data_dir
         self.exclude_file = exclude_file
         self.city_state_map = {}
-        self.hospital_pin_map = (
-            {}
-        )  # Key: (normalized_hospital_name, normalized_city) -> Pincode
+        self.hospital_pin_map = {}  # Key: (normalized_hospital_name, normalized_city) -> Pincode
 
     def load_references(self):
         logger.info("Building Reference Knowledge Base from existing JSONs...")
@@ -170,26 +172,18 @@ class ReferenceDataManager:
             if file_path.name == self.exclude_file.name:
                 continue
 
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self._process_file_data(data)
-                    count += 1
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-                json.JSONDecodeError,
-            ) as e:
-                logger.warning(f"Could not load reference file {file_path.name}: {e}")
+            data = load_json(file_path)
+            if isinstance(data, list):
+                self._process_file_data(data)
+                count += 1
 
         logger.info(f"Loaded references from {count} files.")
         logger.info(f"Knowledge Base: {len(self.city_state_map)} cities mapped.")
 
     def _process_file_data(self, data: list[dict]):
         for item in data:
+            if not isinstance(item, dict):
+                continue
             city = str(item.get("City", "")).strip()
             state = str(item.get("State", "")).strip()
             pincode = str(item.get("Pin Code", "")).strip()
@@ -253,55 +247,43 @@ class DataCleaner:
         if not address:
             return ""
 
-        try:
-            cleaned = address
+        cleaned = address
 
-            # 1. Remove Pincode (anywhere in string)
-            if pincode:
-                cleaned = cleaned.replace(pincode, "")
+        # 1. Remove Pincode (anywhere in string)
+        if pincode:
+            cleaned = cleaned.replace(pincode, "")
 
-            # Helper to strip a specific word from the END of the string
-            def strip_suffix(text, suffix):
-                if not suffix:
-                    return text
-                # Regex: comma(opt) + space(opt) + suffix + space(opt) + end_of_string
-                # (?i) = case insensitive match
-                pattern = r"(?i)(,\s*)?\b" + re.escape(suffix) + r"\s*$"
-                return re.sub(pattern, "", text)
+        # Helper to strip a specific word from the END of the string
+        def strip_suffix(text, suffix):
+            if not suffix:
+                return text
+            # Regex: comma(opt) + space(opt) + suffix + space(opt) + end_of_string
+            # (?i) = case insensitive match
+            pattern = r"(?i)(,\s*)?\b" + re.escape(suffix) + r"\s*$"
+            return re.sub(pattern, "", text)
 
-            # 2. Iteratively clean trailing junk and City/State
-            # We loop because removing "State" might expose "City" at the end.
-            # e.g. "Address, City, State" -> removes State -> "Address, City" -> removes City
-            for _ in range(3):
-                # First, clean trailing commas, dashes, or spaces left behind by previous steps
-                cleaned = re.sub(r"[,\s-]+$", "", cleaned)
+        # 2. Iteratively clean trailing junk and City/State
+        # We loop because removing "State" might expose "City" at the end.
+        # e.g. "Address, City, State" -> removes State -> "Address, City" -> removes City
+        for _ in range(3):
+            # First, clean trailing commas, dashes, or spaces left behind by previous steps
+            cleaned = re.sub(r"[,\s-]+$", "", cleaned)
 
-                original_len = len(cleaned)
+            original_len = len(cleaned)
 
-                # Try removing State from the end
-                if state:
-                    cleaned = strip_suffix(cleaned, state)
+            # Try removing State from the end
+            if state:
+                cleaned = strip_suffix(cleaned, state)
 
-                # Try removing City from the end
-                if city:
-                    cleaned = strip_suffix(cleaned, city)
+            # Try removing City from the end
+            if city:
+                cleaned = strip_suffix(cleaned, city)
 
-                # If nothing changed in this pass, we are done
-                if len(cleaned) == original_len:
-                    break
+            # If nothing changed in this pass, we are done
+            if len(cleaned) == original_len:
+                break
 
-            return cleaned.strip()
-
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AttributeError,
-            json.JSONDecodeError,
-        ) as e:
-            logger.error(f"Error cleaning address: {e}")
-            return address
+        return cleaned.strip()
 
     @staticmethod
     def correct_state_spelling(state_name: str) -> str:
@@ -340,50 +322,24 @@ class DataCleaner:
         return ""
 
 
-def delete_excel():
-    """Deletes the Excel file if it exists."""
-    if EXCEL_FILE.exists():
-        try:
-            os.remove(EXCEL_FILE)
-            logger.info(f"Deleted existing file: {EXCEL_FILE.name}")
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AttributeError,
-            json.JSONDecodeError,
-        ) as e:
-            logger.error(f"Error deleting file {EXCEL_FILE.name}: {e}")
-
-
-def download_file_with_playwright():
+def download_file_with_playwright() -> bool:
     """
-    Launches browser, navigates to page, passes WAF, finds the link, and downloads the file.
+    Opens the page in a visible browser (the site's WAF blocks headless ones),
+    finds the 'List of Excluded Providers' link and saves the Excel file.
     """
-    delete_excel()
-
-    with sync_playwright() as p:
-        logger.info("Launching Browser...")
-        browser = p.chromium.launch(
+    remove_file(EXCEL_FILE)
+    logger.info("Launching Browser...")
+    try:
+        with open_page(
             headless=False,
-            args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            user_agent=BROWSER_USER_AGENT,
+            extra_args=["--start-maximized"],
             accept_downloads=True,
-        )
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
-        page = context.new_page()
-
-        try:
+        ) as page:
             logger.info(f"Navigating to {TARGET_URL}...")
             page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
             time.sleep(10)  # Wait for any dynamic content to load
 
-            # Robust Locator
             link_locator = page.get_by_text(
                 re.compile("List of Excluded Providers", re.IGNORECASE)
             )
@@ -391,150 +347,124 @@ def download_file_with_playwright():
                 link_locator = page.locator("a[href*='.xlsx']").filter(
                     has_text="EXCLUDE"
                 )
-
             if not link_locator.count():
                 logger.error("Download link not found.")
-                return
+                return False
 
             link_locator.first.wait_for(state="visible", timeout=30000)
-
             with page.expect_download() as download_info:
                 link_locator.first.click()
-
-            download = download_info.value
-            download.save_as(EXCEL_FILE)
+            download_info.value.save_as(EXCEL_FILE)
             logger.info(f"Saved to {EXCEL_FILE}")
             time.sleep(2)
-
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AttributeError,
-            json.JSONDecodeError,
-        ) as e:
-            logger.error(f"Playwright Error: {e}")
-        finally:
-            browser.close()
+    except BROWSER_ERRORS as e:
+        logger.error(f"Playwright Error: {e}")
+        return False
+    return EXCEL_FILE.exists()
 
 
-def parse_excel_to_json():
-    """
-    Reads Excel, extracts hidden fields, cleans data, and saves JSON.
-    """
+def find_column(columns, keywords: list[str]) -> str | None:
+    """First column whose (lower-cased) name contains any keyword."""
+    for col in columns:
+        if any(k in col for k in keywords):
+            return col
+    return None
+
+
+def read_excel() -> pd.DataFrame | None:
+    logger.info(f"Reading Excel file: {EXCEL_FILE.name}")
+    try:
+        # First row is a title, not the header
+        df = pd.read_excel(EXCEL_FILE, skiprows=1)
+    except EXCEL_ERRORS as e:
+        logger.error(f"Excel Parsing Error: {e}")
+        return None
+    df.dropna(how="all", inplace=True)
+    df.columns = df.columns.astype(str).str.lower().str.strip()
+    return df
+
+
+def row_to_record(row, cols: dict, ref_manager: "ReferenceDataManager") -> dict | None:
+    """Builds one record, filling in missing PIN/State from the reference data."""
+    name = DataCleaner.clean_text(row.get(cols["name"]))
+    if not name or cols["name"] in name.lower():
+        return None  # Blank or repeated header row
+
+    raw_address = DataCleaner.clean_text(row.get(cols["address"]))
+    city = DataCleaner.clean_text(row.get(cols["city"]))
+
+    # PIN: from the address text, else from the same hospital in other insurers' lists
+    pincode = DataCleaner.extract_pincode(raw_address) or (
+        ref_manager.get_pincode_by_match(name, city)
+    )
+
+    # State: address text -> other insurers' lists -> known major cities
+    state = (
+        DataCleaner.detect_state_in_text(raw_address)
+        or ref_manager.get_state(city)
+        or DataCleaner.infer_state_from_city(city)
+    )
+
+    final_address = (
+        DataCleaner.cleanup_address(raw_address, pincode, city, state)
+        or raw_address
+        or city
+    )
+    if state:
+        state = DataCleaner.correct_state_spelling(state)
+    logger.info(f"{name} | {state} | {city}")
+
+    return {
+        "Hospital Name": name,
+        "Address": final_address,
+        "City": city,
+        "State": state,
+        "Pin Code": pincode,
+    }
+
+
+def parse_excel_to_json() -> bool:
+    """Reads the Excel file, cleans/enriches each row and saves the JSON."""
     if not EXCEL_FILE.exists():
         logger.error(f"{EXCEL_FILE.name} file not found. Skipping parsing.")
-        return
+        return False
 
-    # --- 1. Load Reference Data ---
     ref_manager = ReferenceDataManager(DATA_DIR, OUTPUT_JSON_FILE)
     ref_manager.load_references()
 
-    logger.info(f"Reading Excel file: {EXCEL_FILE.name}")
-    try:
-        # Load Excel, Skip first row (header noise)
-        df = pd.read_excel(EXCEL_FILE, skiprows=1)
-        df.dropna(how="all", inplace=True)
-        # Normalize headers to lowercase for matching
-        df.columns = df.columns.astype(str).str.lower().str.strip()
+    df = read_excel()
+    if df is None:
+        return False
 
-        # Find columns
-        def get_col(keywords):
-            for col in df.columns:
-                if any(k in col for k in keywords):
-                    return col
-            return None
+    cols = {
+        "name": find_column(
+            df.columns, ["provider name", "hospital name", "name of the provider"]
+        ),
+        "city": find_column(df.columns, ["city", "town", "city/town"]),
+        "address": find_column(df.columns, ["address", "location", "hospital address"]),
+    }
+    if not cols["name"]:
+        logger.error("Column 'Hospital Name' not found.")
+        return False
 
-        col_name = get_col(["provider name", "hospital name", "name of the provider"])
-        col_city = get_col(["city", "town", "city/town"])
-        col_addr = get_col(["address", "location", "hospital address"])
+    records = []
+    for _, row in df.iterrows():
+        record = row_to_record(row, cols, ref_manager)
+        if record:
+            records.append(record)
+    logger.info(f"Extracted {len(records)} records.")
 
-        if not col_name:
-            logger.error("Column 'Hospital Name' not found.")
-            return
-
-        data_list = []
-
-        for _, row in df.iterrows():
-            # Extract Name
-            name = DataCleaner.clean_text(row.get(col_name))
-            if not name or col_name in name.lower():
-                continue
-
-            raw_address = DataCleaner.clean_text(row.get(col_addr))
-            city = DataCleaner.clean_text(row.get(col_city))
-
-            # --- 1. PINCODE EXTRACTION ---
-            pincode = DataCleaner.extract_pincode(raw_address)
-            # Try lookup from other JSONs (if same hospital name exists)
-            if not pincode:
-                pincode = ref_manager.get_pincode_by_match(name, city)
-
-            # --- 2. STATE DETECTION & CORRECTION ---
-            state = ""
-
-            # A. Try detecting from Address text first
-            state = DataCleaner.detect_state_in_text(raw_address)
-            # B. If not found, try from Reference Data
-            if not state:
-                state = ref_manager.get_state(city)
-            # C. If not found, try inferring from City
-            if not state:
-                state = DataCleaner.infer_state_from_city(city)
-
-            # Remove pincode from address
-            final_address = DataCleaner.cleanup_address(
-                raw_address, pincode, city, state
-            )
-            if not final_address:
-                # Fallback
-                if raw_address:
-                    final_address = raw_address
-                else:
-                    final_address = city
-            # D. If found, correct spelling using difflib
-            if state:
-                state = DataCleaner.correct_state_spelling(state)
-            logger.info(f"{name} | {state} | {city}")
-
-            record = {
-                "Hospital Name": name,
-                "Address": final_address,
-                "City": city,
-                "State": state,
-                "Pin Code": pincode,
-            }
-            data_list.append(record)
-
-        logger.info(f"Extracted {len(data_list)} records.")
-
-        with open(OUTPUT_JSON_FILE, "w", encoding="utf-8") as f:
-            json.dump(data_list, f, indent=4, ensure_ascii=False)
-        logger.info(f"Successfully saved JSON to {OUTPUT_JSON_FILE}")
-        delete_excel()
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        json.JSONDecodeError,
-    ) as e:
-        logger.error(f"Excel Parsing Error: {e}")
+    if not save_records(COMPANY, records):
+        return False
+    remove_file(EXCEL_FILE)
+    return True
 
 
-def main():
-    if not os.path.exists(DATA_DIR):
-        os.makedirs(DATA_DIR)
-
-    # 1. Download excel file
-    download_file_with_playwright()
-
-    # 2. Parse
-    if EXCEL_FILE.exists():
-        parse_excel_to_json()
+def main() -> bool:
+    if not download_file_with_playwright():
+        return False
+    return parse_excel_to_json()
 
 
 if __name__ == "__main__":
-    main()
+    run_script(main)
