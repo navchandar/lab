@@ -23,6 +23,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # jobs.json, charts_data.json and company_data.json live on the data branch
+      - name: Load data files
+        run: bash .github/scripts/load-data.sh
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -39,9 +43,6 @@ jobs:
         working-directory: jobs
         run: npm run fetch
 
-      - name: Git Pull Latest Changes
-        run: git pull origin ${{ github.ref_name }}
-
       - name: Classify jobs
         working-directory: jobs
         run: npm run classify
@@ -50,9 +51,12 @@ jobs:
         working-directory: jobs
         run: npm run analyze
 
-      - name: Commit and push if changed
-        uses: stefanzweifel/git-auto-commit-action@v7
-        with:
-          commit_message: "build: updated Jobs data"
-          # Target all .json files inside /jobs
-          file_pattern: "jobs/*.json*"
+      - name: Set Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Save data files to the data branch
+        run: >-
+          bash .github/scripts/save-data.sh "build: updated Jobs data"
+          jobs/jobs.json jobs/jobs.json.gz jobs/charts_data.json

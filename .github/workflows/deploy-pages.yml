@@ -1,0 +1,65 @@
+name: Deploy Pages
+
+# Publishes the site from main plus the data files on the data branch.
+# Workflows that push with GITHUB_TOKEN don't trigger push events, so this
+# runs after each workflow that updates main or the data branch instead.
+on:
+  workflow_run:
+    workflows:
+      - Sanity Check
+      - Fetch Jobs
+      - Fetch Company Data
+      - Fetch EV Data
+      - Fetch World Map Data
+      - Generate Maps
+      - Generate Previews
+      - Fetch Video Convertor Assets
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time; a newer pending run replaces an older pending one
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Load data files
+        run: bash .github/scripts/load-data.sh
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      # Same Jekyll build GitHub Pages used when publishing from the branch
+      - name: Build site
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./
+          destination: ./_site
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

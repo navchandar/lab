@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import logging
+import lzma
 import os
 import random
 import re
@@ -31,7 +32,7 @@ logger = logging.getLogger(__name__)
 # --- Configuration & Constants ---
 BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "company_data.json"
-HISTORY_FILE = BASE_DIR / "company_history.csv"
+HISTORY_FILE = BASE_DIR / "company_history.csv.xz"
 CHARTS_DATA_FILE = BASE_DIR / "charts_data.json"
 TEMP_FILE = BASE_DIR / "comp.json"
 JOBS_DATA = BASE_DIR / "../jobs/jobs.json"
@@ -754,7 +755,7 @@ class GrowthAnalytics:
             return {}
 
         try:
-            with open(HISTORY_FILE, mode="r", encoding="utf-8") as f:
+            with lzma.open(HISTORY_FILE, mode="rt", encoding="utf-8", newline="") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     handle = row["handle"]
@@ -767,6 +768,8 @@ class GrowthAnalytics:
             KeyError,
             json.JSONDecodeError,
             TypeError,
+            lzma.LZMAError,
+            EOFError,
         ) as e:
             logger.error(f"Failed to read CSV history: {e}")
             return {}
@@ -775,7 +778,7 @@ class GrowthAnalytics:
     def _save_history_file(data: dict) -> None:
         """Flattens the dictionary and saves it into a compact CSV format, sorted by Handle and Date."""
         try:
-            with open(HISTORY_FILE, mode="w", encoding="utf-8", newline="") as f:
+            with lzma.open(HISTORY_FILE, mode="wt", encoding="utf-8", newline="") as f:
                 writer = csv.writer(f, quoting=csv.QUOTE_ALL)
                 # Header row for csv file
                 writer.writerow(["handle", "date", "count"])

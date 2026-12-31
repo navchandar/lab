@@ -75,6 +75,10 @@ jobs:
           config_path: config/.spellcheck.yml
           task_name: HTML
 
+      # Pages link to jobs/company data files that live on the data branch
+      - name: Load data files
+        run: bash .github/scripts/load-data.sh
+
       # Restore cache with this branch name
       - name: Restore lychee cache
         id: restore-cache

@@ -26,6 +26,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # company_data.json, company_history.csv.xz and jobs.json live on the data branch
+      - name: Load data files
+        working-directory: ${{ github.workspace }}
+        run: bash .github/scripts/load-data.sh
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -39,12 +44,13 @@ jobs:
       - name: Run Script
         run: python company_data_parser.py
 
-      - name: Git Pull Latest Changes
-        run: git pull origin ${{ github.ref_name }}
+      - name: Set Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Commit and push if changed
-        uses: stefanzweifel/git-auto-commit-action@v7
-        with:
-          commit_message: "build: updated company data"
-          # Ensure it picks up the JSON file inside the company folder
-          file_pattern: "company/*.json company/*.csv"
+      - name: Save data files to the data branch
+        working-directory: ${{ github.workspace }}
+        run: >-
+          bash .github/scripts/save-data.sh "build: updated company data"
+          company/company_data.json company/company_history.csv.xz company/charts_data.json
